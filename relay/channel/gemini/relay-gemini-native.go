@@ -11,6 +11,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -28,6 +29,11 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	}
 
 	logger.LogDebug(c, "Gemini native response body: %s", responseBody)
+
+	// 兜底：部分上游把生成图片写成 parts[].text 里的 Markdown data URI，
+	// 统一还原为标准 inlineData（无标记时原样返回，零分配）。
+	// 放在解析之前，使用量估算才能识别为图片而不是把 base64 当文本计费。
+	responseBody = relayconvert.NormalizeGeminiChatResponseMarkdownImages(responseBody)
 
 	// 解析为 Gemini 原生响应格式
 	var geminiResponse dto.GeminiChatResponse
@@ -87,9 +93,15 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
+	normalizer := relayconvert.NewGeminiMarkdownStreamNormalizer()
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		err := helper.StringData(c, data)
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+		out := normalizer.NormalizeChunk([]byte(data))
+		if out == nil {
+			// 整块内容仍被缓冲为未完成的 Markdown 图片，暂不下发。
+			return true
+		}
+		err := helper.StringData(c, string(out))
 		if err != nil {
 			logger.LogError(c, "failed to write stream data: "+err.Error())
 			return false
@@ -97,4 +109,12 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
+	if apiErr == nil {
+		if flushed := normalizer.Flush(); flushed != nil {
+			if err := helper.StringData(c, string(flushed)); err != nil {
+				logger.LogError(c, "failed to write stream data: "+err.Error())
+			}
+		}
+	}
+	return usage, apiErr
 }

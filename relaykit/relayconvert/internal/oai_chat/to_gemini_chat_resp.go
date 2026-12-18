@@ -16,6 +16,7 @@ type ChatToGeminiStreamState struct {
 	toolByID        map[chatToGeminiStreamToolIDKey]*chatToGeminiStreamTool
 	finishedChoices map[int]bool
 	seenChoices     map[int]bool
+	pendingText     map[int]*chatToGeminiPendingText
 	usage           *dto.Usage
 	usageEmitted    bool
 	finalized       bool
@@ -98,10 +99,12 @@ func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta
 
 		textContent := choice.Message.StringContent()
 		if textContent != "" {
-			part := dto.GeminiPart{
-				Text: textContent,
+			parts, _, err := SplitGeminiMarkdownParts(textContent, false, true)
+			if err != nil {
+				// Keep the original text when a markdown data URI cannot be decoded.
+				parts = []dto.GeminiPart{{Text: textContent}}
 			}
-			content.Parts = append(content.Parts, part)
+			content.Parts = append(content.Parts, parts...)
 		}
 
 		toolCalls := choice.Message.ParseToolCalls()
@@ -212,10 +215,11 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 			// 处理文本内容
 			textContent := choice.Delta.GetContentString()
 			if textContent != "" {
-				part := dto.GeminiPart{
-					Text: textContent,
+				parts, _, err := SplitGeminiMarkdownParts(textContent, false, true)
+				if err != nil {
+					parts = []dto.GeminiPart{{Text: textContent}}
 				}
-				content.Parts = append(content.Parts, part)
+				content.Parts = append(content.Parts, parts...)
 			}
 		}
 
@@ -254,6 +258,9 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 	if s.seenChoices == nil {
 		s.seenChoices = make(map[int]bool)
 	}
+	if s.pendingText == nil {
+		s.pendingText = make(map[int]*chatToGeminiPendingText)
+	}
 	if openAIResponse.Usage != nil {
 		s.usage = UsageFromChatUsage(openAIResponse.Usage)
 	}
@@ -289,9 +296,54 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 			},
 		}
 		if hasText {
-			candidate.Content.Parts = append(candidate.Content.Parts, dto.GeminiPart{Text: choice.Delta.GetContentString()})
+			delta := choice.Delta.GetContentString()
+			pending := s.pendingText[choice.Index]
+			handled := false
+			if pending != nil && pending.waitingCloseParen && !hasFinish {
+				if closeIdx := strings.IndexByte(delta, ')'); closeIdx == -1 {
+					// Still inside the base64 payload: append without re-parsing.
+					pending.buf = append(pending.buf, delta...)
+					handled = true
+				} else {
+					complete := string(pending.buf) + delta[:closeIdx+1]
+					parts, _, err := SplitGeminiMarkdownParts(complete, false, true)
+					if err != nil {
+						parts = []dto.GeminiPart{{Text: complete}}
+					}
+					candidate.Content.Parts = append(candidate.Content.Parts, parts...)
+					delete(s.pendingText, choice.Index)
+					delta = delta[closeIdx+1:]
+					handled = delta == ""
+				}
+			}
+			if !handled {
+				text := delta
+				if pending != nil && s.pendingText[choice.Index] == pending {
+					text = string(pending.buf) + delta
+				}
+				parts, rest, err := SplitGeminiMarkdownParts(text, true, true)
+				if err != nil {
+					// Keep the buffered markdown as text when it cannot be decoded.
+					parts, rest = []dto.GeminiPart{{Text: text}}, ""
+				}
+				candidate.Content.Parts = append(candidate.Content.Parts, parts...)
+				if rest != "" {
+					s.pendingText[choice.Index] = newChatToGeminiPendingText(rest)
+				} else {
+					delete(s.pendingText, choice.Index)
+				}
+			}
 		}
 		if hasFinish {
+			if pending := s.pendingText[choice.Index]; pending != nil && len(pending.buf) > 0 {
+				delete(s.pendingText, choice.Index)
+				pendingText := string(pending.buf)
+				if n := len(candidate.Content.Parts); n > 0 && candidate.Content.Parts[n-1].InlineData == nil && candidate.Content.Parts[n-1].Text != "" {
+					candidate.Content.Parts[n-1].Text += pendingText
+				} else {
+					candidate.Content.Parts = append(candidate.Content.Parts, dto.GeminiPart{Text: pendingText})
+				}
+			}
 			parts, err := s.finishChoice(choice.Index)
 			if err != nil {
 				return nil, err
@@ -351,6 +403,10 @@ func (s *ChatToGeminiStreamState) Finalize(info convmeta.Meta) ([]*dto.GeminiCha
 		parts, err := s.finishChoice(choiceIndex)
 		if err != nil {
 			return nil, err
+		}
+		if pending := s.pendingText[choiceIndex]; pending != nil && len(pending.buf) > 0 {
+			parts = append([]dto.GeminiPart{{Text: string(pending.buf)}}, parts...)
+			delete(s.pendingText, choiceIndex)
 		}
 		finishReason := "STOP"
 		candidates = append(candidates, dto.GeminiChatCandidate{

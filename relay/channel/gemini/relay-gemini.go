@@ -485,7 +485,9 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		responseBody = claudeRespStr
 	case types.RelayFormatGemini:
-		break
+		// 兜底：部分上游把生成图片写成 parts[].text 里的 Markdown data URI，
+		// 统一还原为标准 inlineData（无标记时原样返回，零分配）。
+		responseBody = relayconvert.NormalizeGeminiChatResponseMarkdownImages(responseBody)
 	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
